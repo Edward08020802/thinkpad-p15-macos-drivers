@@ -1,0 +1,412 @@
+diff --git a/AirportItlwm/AirportItlwm-Tahoe-Info.plist b/AirportItlwm/AirportItlwm-Tahoe-Info.plist
+index 52a3d6e..e725ecc 100644
+--- a/AirportItlwm/AirportItlwm-Tahoe-Info.plist
++++ b/AirportItlwm/AirportItlwm-Tahoe-Info.plist
+@@ -50,9 +50,9 @@
+ 			<key>IOClass</key>
+ 			<string>IOPCIEDeviceWrapper</string>
+ 			<key>IOPCIMatch</key>
+-			<string>0x7AF08086</string>
++			<string>0x7AF08086 0x06F08086</string>
+ 			<key>IOPCISecondaryMatch</key>
+-			<string>0x00748086</string>
++			<string>0x00748086 0x00708086</string>
+ 			<key>IOProbeScore</key>
+ 			<integer>70000</integer>
+ 			<key>IOProviderClass</key>
+diff --git a/AirportItlwm/AirportItlwmSkywalkInterface.cpp b/AirportItlwm/AirportItlwmSkywalkInterface.cpp
+index 323a37f..46022d4 100644
+--- a/AirportItlwm/AirportItlwmSkywalkInterface.cpp
++++ b/AirportItlwm/AirportItlwmSkywalkInterface.cpp
+@@ -1332,8 +1332,10 @@ IOReturn AirportItlwmSkywalkInterface::nativeRequest(OSObject *, void *object,
+     // the worker releases it, rather than racing the firmware command ring.
+     if (self->fHalService && self->fHalService->nativeP2pBusy() &&
+         (op == Scan || op == Join || op == AbortScan || op == AbortJoin ||
+-         op == Leave || op == Address || op == Cipher))
++         op == Leave || op == Address || op == Cipher)) {
++        if (op == Scan) self->noteScanAdmission(kIOReturnBusy);
+         return kIOReturnBusy;
++    }
+     if (uintptr_t(operation) == Scan || uintptr_t(operation) == Join) {
+         // The userland build property can appear after the controller starts.
+         // Recheck each request so an early NotReady remains recoverable.
+@@ -1357,6 +1359,7 @@ IOReturn AirportItlwmSkywalkInterface::nativeRequest(OSObject *, void *object,
+                 self->setProperty("NativeScanRejectField",backend->scanRejectField(),32);
+                 self->setProperty("NativeScanResult",uint32_t(result),32);
+                 self->setProperty("NativeScanTimingPolicy",result==kIOReturnSuccess ? "Intel firmware defaults" : "not accepted");
++                self->noteScanAdmission(result);
+                 return result;
+             }
+         case Join:
+@@ -1764,6 +1767,68 @@ void AirportItlwmSkywalkInterface::captureNativeAuthorization(bool up) {
+ void AirportItlwmSkywalkInterface::captureNativeTick(uint32_t elapsed) {
+     if (nativeIngress) nativeIngress->signal(9, elapsed);
+ }
++// P15 local fix (2026-11-15): after some wakes every native scan was rejected
++// Busy for minutes and only a Wi-Fi Off/On recovered. Detect a scan engine
++// that makes no progress and ask the controller for that same stop/start.
++// All three run on the radio gate (nativeRequest and the ingress consumer).
++void AirportItlwmSkywalkInterface::noteScanAdmission(IOReturn result) {
++    if (result == kIOReturnBusy) {
++        if (scanBusyRejects != UINT32_MAX) ++scanBusyRejects;
++        scanSinceRejectMs = 0;
++    } else if (result == kIOReturnSuccess) {
++        scanBusyRejects = scanBusyMs = scanSinceRejectMs = 0;
++    }
++}
++void AirportItlwmSkywalkInterface::noteScanProgress(bool completed) {
++    scanStallMs = scanBusyMs = scanBusyRejects = scanSinceRejectMs = 0;
++    if (completed) scanStallRecoveries = 0;
++}
++void AirportItlwmSkywalkInterface::observeScanStall(uint32_t elapsed) {
++    // A full firmware scan takes about 6 s; the backend abandons one after 20 s.
++    constexpr uint32_t kStallMs = 20000;
++    constexpr uint32_t kRecentRejectMs = 5000;
++    constexpr uint32_t kMinRejects = 10;
++    constexpr uint32_t kMaxConsecutiveRecoveries = 3;
++    if (!fHalService || !nativeBackend || !instance) return;
++    auto ic = fHalService->get80211Controller();
++    if (!(ic->ic_if.if_flags & IFF_RUNNING) || addressQuarantined ||
++        nativeBackend->changingAddress()) {
++        scanStallMs = scanBusyMs = scanBusyRejects = scanSinceRejectMs = 0;
++        return;
++    }
++    const uint32_t phase = ic->ic_tahoe_scan_state ? ic->ic_tahoe_scan_state(ic) : ITL_TAHOE_SCAN_IDLE;
++    const uint32_t backendState = (nativeBackend->scanning() ? 1U : 0U) |
++        (nativeBackend->scanDraining() ? 2U : 0U);
++    auto add = [elapsed](uint32_t &value) {
++        value = value > UINT32_MAX - elapsed ? UINT32_MAX : value + elapsed;
++    };
++    if (phase != ITL_TAHOE_SCAN_IDLE || backendState) add(scanStallMs);
++    else scanStallMs = 0;
++    if (scanBusyRejects) { add(scanBusyMs); add(scanSinceRejectMs); }
++    else scanBusyMs = scanSinceRejectMs = 0;
++    uint32_t reason = 0;
++    if (scanStallMs >= kStallMs)
++        reason = AirportItlwm::kNativeRecoveryScanStall;
++    else if (scanBusyRejects >= kMinRejects && scanBusyMs >= kStallMs &&
++             scanSinceRejectMs <= kRecentRejectMs)
++        reason = AirportItlwm::kNativeRecoveryScanBusy;
++    if (!reason) return;
++    setProperty("NativeScanStallReason", reason, 32);
++    setProperty("NativeScanStallPhase", phase, 32);
++    setProperty("NativeScanStallBackend", backendState, 32);
++    setProperty("NativeScanStallRejects", scanBusyRejects, 32);
++    setProperty("NativeScanStallLinkState", uint32_t(ic->ic_state), 32);
++    scanStallMs = scanBusyMs = scanBusyRejects = scanSinceRejectMs = 0;
++    if (scanStallRecoveries >= kMaxConsecutiveRecoveries) {
++        // Recovering did not help three times in a row: stop resetting the
++        // radio until a scan completes again.
++        setProperty("NativeScanStallGaveUp", 1U, 32);
++        return;
++    }
++    ++scanStallRecoveries;
++    instance->requestNativeScanRecovery(reason);
++}
++
+ void AirportItlwmSkywalkInterface::consumeNative(void *context, const NativeWifi::IngressEntry &entry) {
+     auto self = static_cast<AirportItlwmSkywalkInterface *>(context);
+     auto backend = self->nativeBackend;
+@@ -1787,8 +1852,10 @@ void AirportItlwmSkywalkInterface::consumeNative(void *context, const NativeWifi
+             }
+             backend->observeScanComplete(entry.value, entry.detail);
+             if (!backend->scanning()) self->fHalService->get80211Controller()->ic_tahoe_scan_requested = false;
++            self->noteScanProgress(entry.detail == 1);
+             break;
+         case ITL_TAHOE_EVT_SCAN_RESET_DRAINED:
++            self->noteScanProgress(false);
+             backend->observeScanReset(entry.value);
+             if (entry.value && entry.value == self->pendingScanAddressGeneration) {
+                 memcpy(self->previousScanAddress, self->pendingScanAddress, 6);
+@@ -1807,6 +1874,7 @@ void AirportItlwmSkywalkInterface::consumeNative(void *context, const NativeWifi
+         }
+         case ITL_TAHOE_EVT_DRIVER_READY:
+         case ITL_TAHOE_EVT_DRIVER_STOPPED:
++            self->noteScanProgress(false);
+             backend->driverState(entry.kind == ITL_TAHOE_EVT_DRIVER_READY);
+             // IRQ/task ingress only changed atomics. Publish and notify from
+             // this owned, serialized consumer after a real HAL state event.
+@@ -1817,7 +1885,10 @@ void AirportItlwmSkywalkInterface::consumeNative(void *context, const NativeWifi
+         case ITL_TAHOE_EVT_RESET_BEGIN:
+             if (!backend->changingAddress()) backend->driverState(false);
+             break;
+-        case 9: backend->tick(entry.value); break;
++        case 9:
++            backend->tick(entry.value);
++            self->observeScanStall(entry.value);
++            break;
+         case 10: backend->observeAuthorization(entry.value != 0); break;
+         case IEEE80211_EVT_COUNTRY_CODE_UPDATE:
+             self->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, false); break;
+diff --git a/AirportItlwm/AirportItlwmSkywalkInterface.hpp b/AirportItlwm/AirportItlwmSkywalkInterface.hpp
+index 211f747..59c2eb4 100644
+--- a/AirportItlwm/AirportItlwmSkywalkInterface.hpp
++++ b/AirportItlwm/AirportItlwmSkywalkInterface.hpp
+@@ -432,6 +432,12 @@ private:
+     uint64_t published201Calls {~uint64_t(0)}, published237Calls {~uint64_t(0)};
+     uint64_t publishedPendingBeacons {~uint64_t(0)}, publishedIngressOverflows {~uint64_t(0)};
+     uint32_t published237Status {~uint32_t(0)}, publishedScanState {~uint32_t(0)};
++    // P15 local fix: wedged scan engine detection (all on the radio gate).
++    uint32_t scanStallMs {}, scanBusyMs {}, scanBusyRejects {};
++    uint32_t scanSinceRejectMs {}, scanStallRecoveries {};
++    void noteScanAdmission(IOReturn);
++    void noteScanProgress(bool completed);
++    void observeScanStall(uint32_t elapsed);
+ #endif
+ 
+ private:
+diff --git a/AirportItlwm/AirportItlwmV2.cpp b/AirportItlwm/AirportItlwmV2.cpp
+index 4ecd282..8a03eed 100644
+--- a/AirportItlwm/AirportItlwmV2.cpp
++++ b/AirportItlwm/AirportItlwmV2.cpp
+@@ -673,6 +673,8 @@ void AirportItlwm::stop(IOService *provider)
+     XYLog("%s\n", __PRETTY_FUNCTION__);XYLog("%s\n", __PRETTY_FUNCTION__);
+     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+ #ifdef AIRPORT_TAHOE
++    // A queued scan recovery must not restart a radio that is being torn down.
++    cancelNativeScanRecovery();
+     // This barrier must run outside the radio gate. HAL producers are detached
+     // afterwards; only then may the ingress allocation and its owner refs go.
+     if (fNetIf && !static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->stopNative()) {
+@@ -1643,6 +1645,13 @@ static IOPMPowerState powerStateArray[kPowerStateCount] =
+ 
+ void AirportItlwm::unregistPM()
+ {
++#ifdef AIRPORT_TAHOE
++    cancelNativeScanRecovery();
++    if (nativeRecoveryThreadCall) {
++        thread_call_free(nativeRecoveryThreadCall);
++        nativeRecoveryThreadCall = NULL;
++    }
++#endif
+     if (powerOffThreadCall) {
+         thread_call_free(powerOffThreadCall);
+         powerOffThreadCall = NULL;
+@@ -1694,6 +1703,14 @@ static void handleSetPowerStateOff(thread_call_param_t param0,
+ {
+     AirportItlwm *self = (AirportItlwm *)param0;
+ 
++#ifdef AIRPORT_TAHOE
++    // Runs on the PM thread call, outside every gate: the stop is retried
++    // between gate entries, then sleep is acknowledged.
++    (void)param1;
++    self->sleepStopWithRetry();
++    self->release();
++    return;
++#endif
+     if (param1 == 0)
+     {
+         self->getCommandGate()->runAction((IOCommandGate::Action)
+@@ -1725,6 +1742,10 @@ static void handleSetPowerStateOn(thread_call_param_t param0,
+     }
+ }
+ 
++#ifdef AIRPORT_TAHOE
++static void handleNativeScanRecovery(thread_call_param_t, thread_call_param_t);
++#endif
++
+ IOReturn AirportItlwm::registerWithPolicyMaker(IOService *policyMaker)
+ {
+     IOReturn ret;
+@@ -1738,6 +1759,13 @@ IOReturn AirportItlwm::registerWithPolicyMaker(IOService *policyMaker)
+     powerOnThreadCall  = thread_call_allocate(
+                                             (thread_call_func_t)handleSetPowerStateOn,
+                                               (thread_call_param_t)this);
++#ifdef AIRPORT_TAHOE
++    nativeRecoveryThreadCall = thread_call_allocate(
++                                            (thread_call_func_t)handleNativeScanRecovery,
++                                            (thread_call_param_t)this);
++    // Marks a binary with the local sleep-stop/scan-recovery fix.
++    setProperty("NativeP15ScanRecovery", "2026-11-15");
++#endif
+     ret = pmPolicyMaker->registerPowerDriver(this,
+                                              powerStateArray,
+                                              kPowerStateCount);
+@@ -1757,4 +1785,143 @@ void AirportItlwm::setPowerStateOn()
+     XYLog("%s\n", __FUNCTION__);
+     pmPowerState = kPowerStateOn;
+     pmPolicyMaker->acknowledgeSetPowerState();
++#ifdef AIRPORT_TAHOE
++    // The radio slept still marked running: its firmware state is gone and
++    // no scan can complete. Restart it now instead of waiting for a stall.
++    if (__atomic_exchange_n(&nativeSleepStopRefused, false, __ATOMIC_ACQ_REL))
++        requestNativeScanRecovery(kNativeRecoveryWake);
++#endif
++}
++
++#ifdef AIRPORT_TAHOE
++IOReturn AirportItlwm::nativeSleepStopAction(OSObject *owner, void *, void *, void *, void *)
++{
++    auto self = OSDynamicCast(AirportItlwm, owner);
++    if (!self || !self->bsdInterface || !self->fHalService) return kIOReturnNotReady;
++    self->pmPowerState = kPowerStateOff;
++    return self->disableAdapter(self->bsdInterface);
++}
++
++void AirportItlwm::sleepStopWithRetry()
++{
++    // disableAdapter returns Busy while a net80211 state task owns its queue.
++    // Retry like disableAdapterWithRetry, but without its user-policy abort
++    // (the user still wants Wi-Fi on across sleep) and within the 5 s PM
++    // acknowledgement budget that setPowerState promised.
++    constexpr unsigned kRetryDelayMilliseconds = 25;
++    constexpr uint64_t kRetryWindowNanoseconds = 3000ULL * 1000000ULL;
++    const uint64_t deadline = nativePowerUptimeNanoseconds() + kRetryWindowNanoseconds;
++    IOReturn result = kIOReturnNotReady;
++    uint32_t attempts = 0;
++    while (_fCommandGate) {
++        ++attempts;
++        result = _fCommandGate->runAction(nativeSleepStopAction);
++        if (result != kIOReturnBusy || nativePowerUptimeNanoseconds() >= deadline)
++            break;
++        IOSleep(kRetryDelayMilliseconds);
++    }
++    if (!_fCommandGate) pmPowerState = kPowerStateOff;
++    __atomic_store_n(&nativeSleepStopAttempts, attempts, __ATOMIC_RELAXED);
++    __atomic_store_n(&nativeSleepStopResult, uint32_t(result), __ATOMIC_RELAXED);
++    __atomic_store_n(&nativeSleepStopRefused, result != kIOReturnSuccess, __ATOMIC_RELEASE);
++    setProperty("NativeSleepStopAttempts", attempts, 32);
++    setProperty("NativeSleepStopResult", uint32_t(result), 32);
++    if (result != kIOReturnSuccess)
++        IOLog("AirportItlwm[Tahoe] sleep stop refused result=0x%x attempts=%u; radio restarts at wake\n",
++              result, attempts);
++    pmPolicyMaker->acknowledgeSetPowerState();
++}
++
++static void handleNativeScanRecovery(thread_call_param_t param0, thread_call_param_t)
++{
++    AirportItlwm *self = (AirportItlwm *)param0;
++    self->runNativeScanRecovery();
++    self->release();
++}
++
++void AirportItlwm::requestNativeScanRecovery(uint32_t reason)
++{
++    // Callable from the radio gate or a PM thread; never blocks.
++    if (!nativeRecoveryThreadCall ||
++        __atomic_load_n(&nativeRecoveryStopping, __ATOMIC_ACQUIRE))
++        return;
++    if (__atomic_exchange_n(&nativeRecoveryQueued, true, __ATOMIC_ACQ_REL))
++        return; // one recovery at a time
++    __atomic_store_n(&nativeRecoveryReason, reason, __ATOMIC_RELEASE);
++    retain();
++    if (thread_call_enter(nativeRecoveryThreadCall))
++        release(); // already pending; that invocation holds its own reference
++}
++
++void AirportItlwm::cancelNativeScanRecovery()
++{
++    // Outside every gate. Waits for a running recovery to leave the gate.
++    __atomic_store_n(&nativeRecoveryStopping, true, __ATOMIC_RELEASE);
++    if (nativeRecoveryThreadCall && thread_call_cancel_wait(nativeRecoveryThreadCall)) {
++        __atomic_store_n(&nativeRecoveryQueued, false, __ATOMIC_RELEASE);
++        release(); // the cancelled invocation's reference
++    }
+ }
++
++IOReturn AirportItlwm::nativeRecoveryAction(OSObject *owner, void *argument, void *, void *, void *)
++{
++    auto self = OSDynamicCast(AirportItlwm, owner);
++    auto step = static_cast<NativeRecoveryStep *>(argument);
++    if (!self || !step || !self->bsdInterface || !self->fHalService)
++        return kIOReturnNotReady;
++    if (__atomic_load_n(&self->nativeRecoveryStopping, __ATOMIC_ACQUIRE))
++        return kIOReturnAborted;
++    // Never act while the system sleeps, or against the user's Off.
++    if (self->pmPowerState != kPowerStateOn)
++        return kIOReturnNotReady;
++    if (!self->nativePowerRequested() ||
++        __atomic_load_n(&self->nativePowerOffPending, __ATOMIC_ACQUIRE))
++        return kIOReturnAborted;
++    // A SET_POWER request that ran between our gate entries owns the radio.
++    if (step->stage == 0) step->epoch = self->nativePowerEpoch;
++    else if (step->epoch != self->nativePowerEpoch) return kIOReturnAborted;
++    auto ifp = &self->fHalService->get80211Controller()->ic_if;
++    if (step->stage < 2) {
++        // Already fully down (policy On): only the start is missing.
++        if (!(ifp->if_flags & (IFF_UP | IFF_RUNNING))) return kIOReturnSuccess;
++        return self->disableAdapter(self->bsdInterface);
++    }
++    if (ifp->if_flags & (IFF_UP | IFF_RUNNING)) return kIOReturnSuccess; // someone else started it
++    return self->enableAdapter(self->bsdInterface);
++}
++
++void AirportItlwm::runNativeScanRecovery()
++{
++    // Thread call, outside every gate: the same stop/start a Wi-Fi Off/On
++    // performs, without changing the user's power policy.
++    constexpr unsigned kRetryDelayMilliseconds = 25;
++    constexpr uint64_t kRetryWindowNanoseconds = 3000ULL * 1000000ULL;
++    const uint32_t reason = __atomic_load_n(&nativeRecoveryReason, __ATOMIC_ACQUIRE);
++    NativeRecoveryStep step {0, 0};
++    IOReturn stopResult = kIOReturnNotReady;
++    IOReturn startResult = kIOReturnNotReady;
++    if (_fCommandGate) {
++        const uint64_t deadline = nativePowerUptimeNanoseconds() + kRetryWindowNanoseconds;
++        stopResult = _fCommandGate->runAction(nativeRecoveryAction, &step);
++        step.stage = 1;
++        while (stopResult == kIOReturnBusy && nativePowerUptimeNanoseconds() < deadline) {
++            IOSleep(kRetryDelayMilliseconds);
++            stopResult = _fCommandGate->runAction(nativeRecoveryAction, &step);
++        }
++        if (stopResult == kIOReturnSuccess) {
++            step.stage = 2;
++            startResult = _fCommandGate->runAction(nativeRecoveryAction, &step);
++        }
++    }
++    const uint32_t count = __atomic_add_fetch(&nativeRecoveryCount, 1U, __ATOMIC_RELAXED);
++    if (!__atomic_load_n(&nativeRecoveryStopping, __ATOMIC_ACQUIRE)) {
++        setProperty("NativeScanRecoveryCount", count, 32);
++        setProperty("NativeScanRecoveryReason", reason, 32);
++        setProperty("NativeScanRecoveryStopResult", uint32_t(stopResult), 32);
++        setProperty("NativeScanRecoveryStartResult", uint32_t(startResult), 32);
++    }
++    IOLog("AirportItlwm[Tahoe] scan recovery #%u reason=%u stop=0x%x start=0x%x\n",
++          count, reason, stopResult, startResult);
++    __atomic_store_n(&nativeRecoveryQueued, false, __ATOMIC_RELEASE);
++}
++#endif
+diff --git a/AirportItlwm/AirportItlwmV2.hpp b/AirportItlwm/AirportItlwmV2.hpp
+index e1a7d3a..4432ffa 100644
+--- a/AirportItlwm/AirportItlwmV2.hpp
++++ b/AirportItlwm/AirportItlwmV2.hpp
+@@ -293,6 +293,36 @@ public:
+     OSObject *nativeFaultReporter {nullptr};
+     uint32_t nativeCaptureStarted {0};
+     void releaseNativeCapture();
++
++    // P15 local fix (2026-11-15). System sleep used to try the radio stop
++    // once and acknowledge sleep even when the stop was refused (a state task
++    // still owned the queue), so the radio slept marked running and every
++    // scan after wake was rejected Busy until a manual Wi-Fi Off/On. Sleep now
++    // retries the stop like a SET_POWER Off does, and a wedged scan engine is
++    // recovered with the same stop/start cycle that Off/On performs.
++    enum NativeRecoveryReason : uint32_t {
++        kNativeRecoveryWake = 1,      // sleep stop was refused
++        kNativeRecoveryScanStall = 2, // scan engine busy, no progress
++        kNativeRecoveryScanBusy = 3,  // every scan request rejected Busy
++    };
++    struct NativeRecoveryStep {
++        uint32_t epoch;
++        uint32_t stage; // 0 = first stop, 1 = stop retry, 2 = start
++    };
++    thread_call_t nativeRecoveryThreadCall {nullptr};
++    bool nativeRecoveryQueued {false};   // atomic
++    bool nativeRecoveryStopping {false}; // atomic; set once by stop()
++    bool nativeSleepStopRefused {false}; // atomic
++    uint32_t nativeSleepStopAttempts {0};
++    uint32_t nativeSleepStopResult {0};
++    uint32_t nativeRecoveryReason {0};
++    uint32_t nativeRecoveryCount {0};
++    void sleepStopWithRetry();
++    void requestNativeScanRecovery(uint32_t reason);
++    void runNativeScanRecovery();
++    void cancelNativeScanRecovery();
++    static IOReturn nativeSleepStopAction(OSObject *, void *, void *, void *, void *);
++    static IOReturn nativeRecoveryAction(OSObject *, void *, void *, void *, void *);
+ #endif
+ };
+ 
+diff --git a/scripts/fw_gen.sh b/scripts/fw_gen.sh
+old mode 100644
+new mode 100755

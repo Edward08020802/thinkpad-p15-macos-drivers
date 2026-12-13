@@ -1,0 +1,11 @@
+# build outputs and local upstream checkouts
+/build
+/ref
+/ext
+/re
+*.o
+*.dSYM/
+*.kext/
+.DS_Store
+__pycache__/
+*.pyc

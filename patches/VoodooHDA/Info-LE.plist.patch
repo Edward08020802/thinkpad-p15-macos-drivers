@@ -1,0 +1,22 @@
+diff --git a/tranc/Info-LE.plist b/tranc/Info-LE.plist
+index 872716b..a10f06e 100644
+--- a/tranc/Info-LE.plist
++++ b/tranc/Info-LE.plist
+@@ -112,6 +112,8 @@
+ 			<false/>
+ 			<key>VoodooHDAVerboseLevel</key>
+ 			<integer>0</integer>
++			<key>IOProbeScore</key>
++			<integer>99000</integer>
+ 		</dict>
+ 		<key>VoodooHDA-HDMI</key>
+ 		<dict>
+@@ -172,8 +174,6 @@
+ 	<dict>
+ 		<key>com.apple.iokit.IOAudioFamily</key>
+ 		<string>1.1fc9</string>
+-		<key>com.apple.iokit.IOGraphicsFamily</key>
+-		<string>2.0</string>
+ 		<key>com.apple.iokit.IOPCIFamily</key>
+ 		<string>2.1</string>
+ 		<key>com.apple.kpi.iokit</key>

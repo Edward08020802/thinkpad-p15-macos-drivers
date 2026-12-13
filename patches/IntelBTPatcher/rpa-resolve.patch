@@ -1,0 +1,429 @@
+diff --git a/IntelBTPatcher/IntelBTPatcher.cpp b/IntelBTPatcher/IntelBTPatcher.cpp
+index 79cce98..9612e1f 100644
+--- a/IntelBTPatcher/IntelBTPatcher.cpp
++++ b/IntelBTPatcher/IntelBTPatcher.cpp
+@@ -11,6 +11,210 @@
+ 
+ #include "IntelBTPatcher.hpp"
+ 
++#include <libkern/crypto/aes.h>
++#include <libkern/OSAtomic.h>
++#include <IOKit/IOLocks.h>
++#include <sys/sysctl.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++
++#pragma mark - RPA resolution glue (logic lives in RpaResolve.h)
++
++static inline void rpaAesBlock(aes_encrypt_ctx *ctx, const uint8_t *in, uint8_t *out)
++{
++    uint8_t iv[16] = {0};
++    aes_encrypt_cbc(in, iv, 1, out, ctx);   // one block with a zero IV == ECB
++}
++
++static char gRpaLogBuf[768];
++static size_t gRpaLogLen = 0;
++
++// Called with gRpaLock held: only buffer the text, it is emitted after unlocking.
++#define RPA_LOG(fmt, ...) do { \
++    if (gRpaLogLen < sizeof(gRpaLogBuf) - 2) { \
++        int _n = snprintf(gRpaLogBuf + gRpaLogLen, sizeof(gRpaLogBuf) - gRpaLogLen, fmt "\n", ##__VA_ARGS__); \
++        if (_n > 0) gRpaLogLen = min(gRpaLogLen + (size_t)_n, sizeof(gRpaLogBuf) - 1); \
++    } \
++} while (0)
++#define RPA_AES_CTX aes_encrypt_ctx
++#define RPA_AES_SETKEY(ctx, key) aes_encrypt_key128((key), &(ctx))
++#define RPA_AES_BLOCK(ctx, in, out) rpaAesBlock(&(ctx), (in), (out))
++
++#include "RpaResolve.h"
++
++static RpaState gRpa;
++static IOSimpleLock *gRpaLock = nullptr;
++static volatile SInt32 gRpaPeers = 0;           // number of configured peers; 0 = feature inert
++static void *gEvtPipe = nullptr;                // Intel BT interrupt IN pipe (HCI events)
++static volatile UInt32 gRpaEvents = 0, gRpaEvtWriteFail = 0, gRpaCmdWriteFail = 0, gRpaCmdRewrites = 0, gRpaWrapFull = 0, gRpaWireFail = 0;
++
++static uint64_t rpaNowNs()
++{
++    uint64_t abs = 0, ns = 0;
++    clock_get_uptime(&abs);
++    absolutetime_to_nanoseconds(abs, &ns);
++    return ns;
++}
++
++// Copies out and clears the buffered log. Call with gRpaLock held.
++static void rpaTakeLog(char *out, size_t outLen)
++{
++    size_t n = min(gRpaLogLen, outLen - 1);
++    memcpy(out, gRpaLogBuf, n);
++    out[n] = 0;
++    gRpaLogLen = 0;
++}
++
++static void rpaEmitLog(char *text)
++{
++    char *line = text;
++    while (line && *line) {
++        char *nl = strchr(line, '\n');
++        if (nl) *nl = 0;
++        if (*line) SYSLOG(DRV_NAME, "[RPA] %s", line);
++        line = nl ? nl + 1 : nullptr;
++    }
++}
++
++// Command path. pkt is a full HCI command packet; returns true if it was rewritten.
++static bool rpaProcessCommand(uint8_t *pkt, size_t len)
++{
++    if (gRpaPeers <= 0 || !gRpaLock || len < 3) return false;
++    char log[768];
++    IOSimpleLockLock(gRpaLock);
++    bool modified = rpaOnCommand(gRpa, pkt, len, rpaNowNs());
++    rpaTakeLog(log, sizeof(log));
++    IOSimpleLockUnlock(gRpaLock);
++    rpaEmitLog(log);
++    if (modified) OSIncrementAtomic((volatile SInt32 *)&gRpaCmdRewrites);
++    return modified;
++}
++
++// Event path (USB completion context).
++static void rpaProcessEvent(IOMemoryDescriptor *buf, uint32_t bytes)
++{
++    uint8_t ev[260];
++    if (bytes < 4 || bytes > sizeof(ev)) return;
++    if (buf->readBytes(0, ev, bytes) != bytes) return;
++    if (ev[0] != 0x3E || (uint32_t)ev[1] + 2 != bytes) return;
++    if (ev[2] != 0x01 && ev[2] != 0x02) return;
++    OSIncrementAtomic((volatile SInt32 *)&gRpaEvents);
++    char log[768];
++    bool modified = false;
++    IOSimpleLockLock(gRpaLock);
++    uint64_t now = rpaNowNs();
++    if (ev[2] == 0x02)
++        rpaOnAdvReport(gRpa, ev, bytes, now);
++    else
++        modified = rpaOnConnComplete(gRpa, ev, bytes, now);
++    rpaTakeLog(log, sizeof(log));
++    IOSimpleLockUnlock(gRpaLock);
++    if (modified) {
++        // peer address type + peer address live at offset 7..13 of LE Connection Complete
++        if (buf->writeBytes(7, ev + 7, 7) != 7) {
++            OSIncrementAtomic((volatile SInt32 *)&gRpaEvtWriteFail);
++            SYSLOG(DRV_NAME, "[RPA] failed to rewrite LE Connection Complete event");
++        }
++    }
++    rpaEmitLog(log);
++}
++
++struct RpaEvtWrap {
++    volatile UInt32 busy;
++    IOUSBHostCompletion orig;
++    IOUSBHostCompletion mine;
++    IOMemoryDescriptor *buf;    // prepared (wired) by us in newAsyncIO; completed here
++};
++static RpaEvtWrap gEvtWraps[32];
++
++static void rpaEvtCompletion(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred)
++{
++    RpaEvtWrap *w = (RpaEvtWrap *)owner;
++    IOUSBHostCompletion orig = w->orig;
++    IOMemoryDescriptor *buf = w->buf;
++    w->buf = nullptr;
++    OSCompareAndSwap(1, 0, &w->busy);
++    if (buf) {
++        // readBytes/writeBytes on an IOGeneralMemoryDescriptor need it wired (Tahoe panics with
++        // "IOGMD: not wired for the IODMACommand" otherwise). newAsyncIO prepared it; the USB stack's
++        // own wiring is already gone by the time the completion runs. Unwire before handing it back.
++        if (status == kIOReturnSuccess && gRpaPeers > 0)
++            rpaProcessEvent(buf, bytesTransferred);
++        buf->complete();
++    }
++    if (orig.action)
++        orig.action(orig.owner, parameter, status, bytesTransferred);
++}
++
++#pragma mark - RPA sysctls
++
++// debug.ibtp_rpa_peers: write "<identity addr>,<0|1>,<IRK hex as stored by macOS>[;...]" (root only).
++// Reading returns only the number of peers, never keys. Writing an empty string disables the feature.
++static int rpaSysctlPeers(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[64];
++    snprintf(out, sizeof(out), "%d peer(s) configured (keys are write-only)", (int)gRpaPeers);
++    int err = SYSCTL_OUT(req, out, strlen(out) + 1);
++    if (err || req->newptr == USER_ADDR_NULL)
++        return err;
++    size_t len = req->newlen;
++    if (len > 511)
++        return EINVAL;
++    char *in = (char *)IOMalloc(len + 1);
++    RpaPeer *tmp = (RpaPeer *)IOMalloc(sizeof(RpaPeer) * RPA_MAX_PEERS);
++    if (!in || !tmp) {
++        if (in) IOFree(in, len + 1);
++        if (tmp) IOFree(tmp, sizeof(RpaPeer) * RPA_MAX_PEERS);
++        return ENOMEM;
++    }
++    err = len ? SYSCTL_IN(req, in, len) : 0;
++    in[len] = 0;
++    int n = -1;
++    if (!err) {
++        n = rpaParseConfig(in, tmp);
++        if (n < 0) err = EINVAL;
++    }
++    if (!err) {
++        IOSimpleLockLock(gRpaLock);
++        memcpy(gRpa.peers, tmp, sizeof(RpaPeer) * RPA_MAX_PEERS);
++        gRpaPeers = n;
++        IOSimpleLockUnlock(gRpaLock);
++        SYSLOG(DRV_NAME, "[RPA] %d peer(s) configured, event pipe %s", n, gEvtPipe ? "hooked" : "NOT hooked");
++    }
++    memset(in, 0, len + 1);
++    memset(tmp, 0, sizeof(RpaPeer) * RPA_MAX_PEERS);
++    IOFree(in, len + 1);
++    IOFree(tmp, sizeof(RpaPeer) * RPA_MAX_PEERS);
++    return err;
++}
++
++static int rpaSysctlStatus(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[640];
++    size_t o = 0;
++    o += snprintf(out + o, sizeof(out) - o, "peers=%d evtpipe=%s events=%u cmd_rewrites=%u cmd_write_fail=%u evt_write_fail=%u wrap_full=%u wire_fail=%u",
++                  (int)gRpaPeers, gEvtPipe ? "yes" : "no", gRpaEvents, gRpaCmdRewrites, gRpaCmdWriteFail, gRpaEvtWriteFail, gRpaWrapFull, gRpaWireFail);
++    if (gRpaLock) {
++        uint64_t now = rpaNowNs();
++        IOSimpleLockLock(gRpaLock);
++        for (int i = 0; i < RPA_MAX_PEERS && o < sizeof(out); i++) {
++            RpaPeer &p = gRpa.peers[i];
++            if (!p.valid) continue;
++            long age = p.lastSeenNs ? (long)((now - p.lastSeenNs) / 1000000000ULL) : -1;
++            o += snprintf(out + o, sizeof(out) - o, " | " RPA_FMT_ADDR " rpa=" RPA_FMT_ADDR " age=%lds resolved=%u subs=%u conns=%u no_rpa=%u",
++                          RPA_ARG_ADDR(p.idAddr), RPA_ARG_ADDR(p.lastRpa), age, p.nResolved, p.nSubs, p.nConns, p.nNoRpa);
++        }
++        IOSimpleLockUnlock(gRpaLock);
++    }
++    out[sizeof(out) - 1] = 0;
++    return SYSCTL_OUT(req, out, strlen(out) + 1);
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, ibtp_rpa_peers, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, rpaSysctlPeers, "A", "IntelBTPatcher: LE peers to resolve (write-only keys)");
++SYSCTL_PROC(_debug, OID_AUTO, ibtp_rpa_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, rpaSysctlStatus, "A", "IntelBTPatcher: RPA resolution status");
++
++#pragma mark - Plugin
++
+ static CIntelBTPatcher ibtPatcher;
+ static CIntelBTPatcher *callbackIBTPatcher = nullptr;
+ 
+@@ -72,6 +276,13 @@ bool CIntelBTPatcher::init()
+ {
+     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
+     callbackIBTPatcher = this;
++    if (getKernelVersion() >= KernelVersion::Monterey) {
++        gRpaLock = IOSimpleLockAlloc();
++        if (gRpaLock) {
++            sysctl_register_oid(&sysctl__debug_ibtp_rpa_peers);
++            sysctl_register_oid(&sysctl__debug_ibtp_rpa_status);
++        }
++    }
+     if (getKernelVersion() < KernelVersion::Monterey) {
+         lilu.onKextLoadForce(&IntelBTPatcher_IOBluetoothInfo, 1,
+         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+@@ -128,6 +339,41 @@ void CIntelBTPatcher::processKext(KernelPatcher &patcher, size_t index, mach_vm_
+                 SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", hostDeviceRequest.symbol, patcher.getError());
+                 patcher.clearError();
+             }
++
++            // RPA resolution: find the HCI event pipe and see its completions.
++            // initWithDescriptorsAndOwners took a SuperSpeed companion descriptor before; Tahoe passes the
++            // configuration descriptor. Same arity, so one hook body serves both manglings.
++            static const char *initPipeSymbols[] {
++                "__ZN13IOUSBHostPipe28initWithDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_23ConfigurationDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht",
++                "__ZN13IOUSBHostPipe28initWithDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_37SuperSpeedEndpointCompanionDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht",
++            };
++            bool initRouted = false;
++            for (auto sym : initPipeSymbols) {
++                KernelPatcher::RouteRequest initPipeRequest { sym, newInitPipe, oldInitPipe };
++                patcher.routeMultiple(index, &initPipeRequest, 1, address, size);
++                if (patcher.getError() == KernelPatcher::Error::NoError) {
++                    SYSLOG(DRV_NAME, "routed %s", sym);
++                    initRouted = true;
++                    break;
++                }
++                patcher.clearError();
++            }
++            if (initRouted) {
++                KernelPatcher::RouteRequest asyncIORequest {
++                    "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj",
++                    newAsyncIO,
++                    oldAsyncIO
++                };
++                patcher.routeMultiple(index, &asyncIORequest, 1, address, size);
++                if (patcher.getError() == KernelPatcher::Error::NoError) {
++                    SYSLOG(DRV_NAME, "routed %s", asyncIORequest.symbol);
++                } else {
++                    SYSLOG(DRV_NAME, "failed to resolve %s, error = %d (RPA resolution disabled)", asyncIORequest.symbol, patcher.getError());
++                    patcher.clearError();
++                }
++            } else {
++                SYSLOG(DRV_NAME, "failed to resolve IOUSBHostPipe::initWithDescriptorsAndOwners (RPA resolution disabled)");
++            }
+         }
+     }
+ }
+@@ -163,7 +409,10 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider,
+     HciCommandHdr *hdr = nullptr;
+     uint32_t hdrLen = 0;
+     char hciBuf[MAX_HCI_BUF_LEN] = {0};
+-    
++    IOBufferMemoryDescriptor *rpaReplacement = nullptr;
++    // HCI commands are class requests to the interface (bmRequestType 0x20)
++    bool isHciCommand = request.bmRequestType == makeDeviceRequestbmRequestType(kRequestDirectionOut, kRequestTypeClass, kRequestRecipientInterface);
++
+     if (data == nullptr) {
+         if (descriptor != nullptr &&
+             (getKernelVersion() < KernelVersion::Sequoia || !descriptor->prepare(kIODirectionOut))) {
+@@ -173,6 +422,35 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider,
+             }
+             if (getKernelVersion() >= KernelVersion::Sequoia)
+                 descriptor->complete(kIODirectionOut);
++            if (isHciCommand && hdrLen >= 3 && hdrLen == descriptor->getLength() &&
++                rpaProcessCommand((uint8_t *)hciBuf, hdrLen)) {
++                // Write the rewritten command back; verify, and if the descriptor would not take it,
++                // send a private copy instead (synchronous requests only, async ones go out unmodified).
++                bool ok = false;
++                bool needPrepare = getKernelVersion() >= KernelVersion::Sequoia;
++                if (!needPrepare || descriptor->prepare(kIODirectionOutIn) == kIOReturnSuccess) {
++                    ok = descriptor->writeBytes(0, hciBuf, hdrLen) == hdrLen;
++                    if (needPrepare)
++                        descriptor->complete(kIODirectionOutIn);
++                }
++                if (ok) {
++                    char check[MAX_HCI_BUF_LEN];
++                    ok = false;
++                    if (!needPrepare || descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
++                        ok = descriptor->readBytes(0, check, hdrLen) == hdrLen && memcmp(check, hciBuf, hdrLen) == 0;
++                        if (needPrepare)
++                            descriptor->complete(kIODirectionOut);
++                    }
++                }
++                if (!ok && completion == nullptr) {
++                    rpaReplacement = IOBufferMemoryDescriptor::withBytes(hciBuf, hdrLen, kIODirectionOut);
++                    ok = rpaReplacement != nullptr;
++                }
++                if (!ok) {
++                    OSIncrementAtomic((volatile SInt32 *)&gRpaCmdWriteFail);
++                    SYSLOG(DRV_NAME, "[RPA] could not rewrite HCI command 0x%04x (async=%d), sent unmodified", *(uint16_t *)hciBuf, completion != nullptr);
++                }
++            }
+         }
+         hdr = (HciCommandHdr *)hciBuf;
+         if (hdr->opcode == HCI_OP_LE_SET_SCAN_PARAM) {
+@@ -200,6 +478,8 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider,
+     } else {
+         hdr = (HciCommandHdr *)data;
+         hdrLen = request.wLength - 3;
++        if (isHciCommand && request.wLength >= 3)
++            rpaProcessCommand((uint8_t *)data, request.wLength);
+     }
+     if (hdr) {
+         // HCI reset, we need to send Random address again
+@@ -216,5 +496,70 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider,
+         }
+ #endif
+     }
++    if (rpaReplacement) {
++        rpaReplacement->prepare(kIODirectionOut);
++        IOReturn ret = FunctionCast(newHostDeviceRequest, callbackIBTPatcher->oldHostDeviceRequest)(that, provider, request, data, rpaReplacement, length, completion, timeout);
++        rpaReplacement->complete(kIODirectionOut);
++        rpaReplacement->release();
++        return ret;
++    }
+     return FunctionCast(newHostDeviceRequest, callbackIBTPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
+ }
++
++#pragma mark - RPA resolution: HCI event pipe
++
++#define VENDOR_USB_INTEL 0x8087
++#define USB_CLASS_WIRELESS_CONTROLLER 0xE0
++
++bool CIntelBTPatcher::newInitPipe(void *that, const StandardUSB::EndpointDescriptor *descriptor, const void *configOrCompanion, void *controller, IOUSBHostDevice *device, IOUSBHostInterface *interface, unsigned char a7, unsigned short a8)
++{
++    bool ret = FunctionCast(newInitPipe, callbackIBTPatcher->oldInitPipe)(that, descriptor, configOrCompanion, controller, device, interface, a7, a8);
++    if (ret && device && descriptor && interface) {
++        const StandardUSB::DeviceDescriptor *dd = device->getDeviceDescriptor();
++        const StandardUSB::InterfaceDescriptor *id = interface->getInterfaceDescriptor();
++        if (dd && id && dd->idVendor == VENDOR_USB_INTEL && id->bInterfaceClass == USB_CLASS_WIRELESS_CONTROLLER &&
++            StandardUSB::getEndpointType(descriptor) == kIOUSBEndpointTypeInterrupt && (descriptor->bEndpointAddress & 0x80)) {
++            gEvtPipe = that;
++            SYSLOG(DRV_NAME, "[RPA] HCI event pipe %p (pid 0x%04x ep 0x%02x)", that, dd->idProduct, descriptor->bEndpointAddress);
++        }
++    }
++    return ret;
++}
++
++IOReturn CIntelBTPatcher::newAsyncIO(void *that, IOMemoryDescriptor *dataBuffer, uint32_t dataBufferLength, IOUSBHostCompletion *completion, uint32_t completionTimeoutMs)
++{
++    if (that != nullptr && that == gEvtPipe && completion && completion->action != rpaEvtCompletion && gRpaPeers > 0) {
++        RpaEvtWrap *w = nullptr;
++        for (auto &slot : gEvtWraps) {
++            if (OSCompareAndSwap(0, 1, &slot.busy)) {
++                w = &slot;
++                break;
++            }
++        }
++        if (w && dataBuffer && dataBuffer->prepare() != kIOReturnSuccess) {
++            // cannot wire it: do not look at this transfer at all
++            OSCompareAndSwap(1, 0, &w->busy);
++            w = nullptr;
++            OSIncrementAtomic((volatile SInt32 *)&gRpaWireFail);
++        } else if (!w) {
++            OSIncrementAtomic((volatile SInt32 *)&gRpaWrapFull);
++        }
++        if (w) {
++            w->orig = *completion;
++            w->buf = dataBuffer;
++            w->mine.owner = w;
++            w->mine.action = rpaEvtCompletion;
++            w->mine.parameter = completion->parameter;
++            IOReturn ret = FunctionCast(newAsyncIO, callbackIBTPatcher->oldAsyncIO)(that, dataBuffer, dataBufferLength, &w->mine, completionTimeoutMs);
++            if (ret != kIOReturnSuccess) {
++                // not queued, so no completion will come: undo our wiring and free the slot
++                if (dataBuffer)
++                    dataBuffer->complete();
++                w->buf = nullptr;
++                OSCompareAndSwap(1, 0, &w->busy);
++            }
++            return ret;
++        }
++    }
++    return FunctionCast(newAsyncIO, callbackIBTPatcher->oldAsyncIO)(that, dataBuffer, dataBufferLength, completion, completionTimeoutMs);
++}
+diff --git a/IntelBTPatcher/IntelBTPatcher.hpp b/IntelBTPatcher/IntelBTPatcher.hpp
+index 0e5f7b3..59848a0 100644
+--- a/IntelBTPatcher/IntelBTPatcher.hpp
++++ b/IntelBTPatcher/IntelBTPatcher.hpp
+@@ -11,6 +11,7 @@
+ #include <Headers/kern_patcher.hpp>
+ 
+ #include <IOKit/usb/IOUSBHostDevice.h>
++#include <IOKit/usb/IOUSBHostInterface.h>
+ 
+ #define DRV_NAME "ibtp"
+ 
+@@ -83,10 +84,15 @@ public:
+     
+     static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length,IOUSBHostCompletion *completion, unsigned int timeout);
+ 
+-    
++    // RPA resolution (see RpaResolve.h): HCI event pipe hooks
++    static IOReturn newAsyncIO(void *that, IOMemoryDescriptor *dataBuffer, uint32_t dataBufferLength, IOUSBHostCompletion *completion, uint32_t completionTimeoutMs);
++    static bool newInitPipe(void *that, const StandardUSB::EndpointDescriptor *descriptor, const void *configOrCompanion, void *controller, IOUSBHostDevice *device, IOUSBHostInterface *interface, unsigned char a7, unsigned short a8);
++
+     mach_vm_address_t oldFindQueueRequest {};
+     mach_vm_address_t oldHostDeviceRequest {};
+-    
++    mach_vm_address_t oldAsyncIO {};
++    mach_vm_address_t oldInitPipe {};
++
+ private:
+     static bool _randomAddressInit;
+ };
